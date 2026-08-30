@@ -48,7 +48,7 @@ async function buildMap(cwd: string, force: boolean = false): Promise<cache.Repo
 	const candidates = listCandidateFiles(cwd);
 	const currentPaths = new Set(candidates.map((c) => c.path));
 
-	const map = force ? null : (getExistingMap(cwd));
+	const map = force ? null : getExistingMap(cwd);
 
 	if (!map) {
 		const fresh: cache.RepoMap = {
@@ -59,7 +59,6 @@ async function buildMap(cwd: string, force: boolean = false): Promise<cache.Repo
 		};
 		const parsed = await parseFiles(cwd, candidates, undefined);
 		for (const f of parsed) fresh.files[f.path] = toCachedFile(f);
-		applyDeletions(fresh, currentPaths);
 		memoMaps.set(cwd, fresh);
 		cache.save(cwd, fresh);
 		return fresh;
@@ -167,13 +166,15 @@ export default function (pi: ExtensionAPI) {
 		default: false,
 	});
 
-	function shouldInjectRepoMap(cwd: string, config: RepoMapConfig, map: cache.RepoMap): boolean {
+	function shouldInjectRepoMap(config: RepoMapConfig, map: cache.RepoMap): boolean {
 		const strategy = config.refreshStrategy;
 
 		if (strategy === "never" || strategy === "manual") return false;
 		if (strategy === "always") return true;
 
-		const gitHead = getGitHead(cwd);
+		// buildMap just refreshed this against the repository, no need to
+		// spawn git again
+		const gitHead = map.gitHead;
 		const fileCount = countFiles(map);
 
 		// First injection or strategy is "files"/"auto"
@@ -236,7 +237,7 @@ export default function (pi: ExtensionAPI) {
 		const fileCount = countFiles(map);
 		if (fileCount === 0) return;
 
-		if (!shouldInjectRepoMap(ctx.cwd, config, map)) return;
+		if (!shouldInjectRepoMap(config, map)) return;
 
 		const contextWindow = ctx.model?.contextWindow;
 		const formatted = formatForLLM(map, { contextWindow, tokenBudget: config.tokenBudget });
