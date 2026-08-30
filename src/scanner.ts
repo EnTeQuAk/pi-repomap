@@ -1,19 +1,67 @@
 /**
  * Repository scanner.
  *
- * Walks git-tracked files, parses each with tree-sitter,
- * and collects symbol information per file.
+ * Two-phase scanning:
+ * 1. listCandidateFiles(): git-tracked file listing + stat, no parsing.
+ *    Cheap enough to run on every prompt for staleness detection.
+ * 2. parseFiles(): reads and hashes each file, reuses cached entries whose
+ *    content hash is unchanged, and runs tree-sitter extraction on the rest.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { extractSymbols, extractImports, extractRefs, type FileSymbols } from "./parser.ts";
-import { detectLanguage, isSupportedFile } from "./languages.ts";
+import { analyzeFile, type Symbol } from "./parser.ts";
+import { detectLanguage } from "./languages.ts";
+import type { CachedFile } from "./cache.ts";
 
 const MAX_FILES = 2000;
 // Skip files larger than 512KB; they're likely generated or vendored.
 const MAX_FILE_SIZE = 512 * 1024;
+
+/** Directory names (any depth) we never scan. Matched case-insensitively. */
+const SKIP_DIRS = new Set([
+	".cache",
+	".dart_tool",
+	".git",
+	".idea",
+	".next",
+	".nuxt",
+	".pi",
+	".turbo",
+	".venv",
+	"__pycache__",
+	"bin",
+	"build",
+	"coverage",
+	"dist",
+	"node_modules",
+	"obj",
+	"out",
+	"target",
+	"vendor",
+	"venv",
+	"vscode",
+]);
+
+/** File suffixes that mark generated code. */
+const GENERATED_SUFFIXES = [
+	".g.dart",
+	".freezed.dart",
+	".gr.dart",
+	".generated.ts",
+	".gen.go",
+];
+
+export interface FileMeta {
+	/** Relative path from repo root */
+	path: string;
+	/** File modification time (ms since epoch) */
+	mtime: number;
+	/** File size in bytes */
+	size: number;
+}
 
 export interface ScannedFile {
 	/** Relative path from repo root */
@@ -22,22 +70,127 @@ export interface ScannedFile {
 	mtime: number;
 	/** Detected language name */
 	language: string;
+	/** SHA-256 of the file content at scan time */
+	hash: string;
 	/** Extracted symbols */
-	symbols: FileSymbols;
+	symbols: Symbol[];
 	/** Import paths found in this file */
 	imports: string[];
 	/** Identifier names referenced in this file (for cross-file ranking) */
 	refs: string[];
 }
 
-export interface ScanResult {
-	files: ScannedFile[];
-	/** Number of files skipped due to errors or size limits */
-	skipped: number;
-	/** Number of files over MAX_FILES that were not scanned */
-	truncated: number;
-	/** Total scan duration in ms */
-	duration: number;
+/**
+ * List candidate files with metadata but without parsing.
+ *
+ * Walks git-tracked files, filters for supported languages, skips generated
+ * files and vendored directories, and stats each file.
+ */
+export function listCandidateFiles(cwd: string): FileMeta[] {
+	const allFiles = listGitFiles(cwd);
+
+	// Resolve once; per-file realpathSync calls below are the expensive part.
+	let realCwd: string;
+	try {
+		realCwd = fs.realpathSync(cwd);
+	} catch {
+		return [];
+	}
+
+	const candidates: FileMeta[] = [];
+	for (const relPath of allFiles) {
+		const parts = relPath.split("/");
+		if (parts.some((p) => SKIP_DIRS.has(p.toLowerCase()))) continue;
+		if (relPath.startsWith(".")) continue;
+		if (GENERATED_SUFFIXES.some((s) => relPath.endsWith(s))) continue;
+		if (!detectLanguage(relPath)) continue;
+
+		let fullPath: string;
+		try {
+			fullPath = fs.realpathSync(path.resolve(cwd, relPath));
+		} catch {
+			continue;
+		}
+		if (!fullPath.startsWith(realCwd + "/")) continue;
+
+		let stat: fs.Stats;
+		try {
+			stat = fs.statSync(fullPath);
+		} catch {
+			continue;
+		}
+
+		if (stat.isFile() && stat.size > 0 && stat.size <= MAX_FILE_SIZE) {
+			candidates.push({ path: relPath, mtime: stat.mtimeMs, size: stat.size });
+			if (candidates.length >= MAX_FILES) break;
+		}
+	}
+
+	return candidates;
+}
+
+/**
+ * Read and extract symbols from the given files.
+ *
+ * Each file is read once, hashed, and parsed with a single tree-sitter pass.
+ * When an existing cache entry has the same content hash, it is reused and
+ * only the mtime is refreshed (branch switches and touches stay cheap).
+ *
+ * Files that fail to read or parse are skipped; their previous cache entry,
+ * if any, is left untouched by the caller.
+ */
+export function parseFiles(
+	cwd: string,
+	metas: FileMeta[],
+	existing: Readonly<Record<string, CachedFile>> | undefined,
+): ScannedFile[] {
+	const files: ScannedFile[] = [];
+
+	for (const meta of metas) {
+		let content: string;
+		try {
+			content = fs.readFileSync(path.resolve(cwd, meta.path), "utf-8");
+		} catch {
+			continue;
+		}
+
+		const hash = sha256(content);
+		const language = detectLanguage(meta.path);
+		if (!language) continue;
+
+		const cached = existing?.[meta.path];
+		if (cached?.hash === hash) {
+			files.push({
+				path: meta.path,
+				mtime: meta.mtime,
+				language: cached.language,
+				hash,
+				symbols: cached.symbols,
+				imports: cached.imports,
+				refs: cached.refs,
+			});
+			continue;
+		}
+
+		const analysis = analyzeFile(content, language);
+		if (!analysis) continue;
+
+		files.push({
+			path: meta.path,
+			mtime: meta.mtime,
+			language,
+			hash,
+			symbols: analysis.symbols,
+			imports: analysis.imports,
+			refs: analysis.refs,
+		});
+	}
+
+	return files;
+}
+
+function sha256(content: string): string {
+	return crypto.createHash("sha256").update(content, "utf-8").digest("hex");
 }
 
 /**
@@ -73,99 +226,4 @@ export function getGitHead(cwd: string): string | null {
 	} catch {
 		return null;
 	}
-}
-
-/**
- * Scan a repository for symbols.
- *
- * Walks git-tracked files, filters for supported languages,
- * parses each file, and returns symbol data.
- *
- * Accepts an optional set of paths to limit scanning to (for incremental updates).
- */
-export function scan(cwd: string, onlyPaths?: Set<string>): ScanResult {
-	const start = Date.now();
-	const allFiles = listGitFiles(cwd);
-
-	// Filter out non-source directories (at any depth), generated files, and unsupported files.
-	const skipDirs = ["node_modules", "vendor", "dist", "build", ".git", "__pycache__", ".dart_tool"];
-	const candidates = allFiles
-		.filter((f) => {
-			const parts = f.split("/");
-			if (parts.some((p) => skipDirs.includes(p))) return false;
-			if (f.startsWith(".")) return false;
-			// Skip common generated file patterns
-			if (f.endsWith(".g.dart") || f.endsWith(".freezed.dart") || f.endsWith(".gr.dart")) return false;
-			if (f.endsWith(".generated.ts") || f.endsWith(".gen.go")) return false;
-			return true;
-		})
-		.filter(isSupportedFile);
-	const truncated = Math.max(0, candidates.length - MAX_FILES);
-	const filesToScan = candidates.slice(0, MAX_FILES);
-
-	const files: ScannedFile[] = [];
-	let skipped = 0;
-
-	for (const relPath of filesToScan) {
-		// If incremental, skip files not in the changed set
-		if (onlyPaths && !onlyPaths.has(relPath)) continue;
-
-		const language = detectLanguage(relPath);
-		if (!language) continue;
-
-		let fullPath: string;
-		try {
-			fullPath = fs.realpathSync(path.resolve(cwd, relPath));
-		} catch {
-			skipped++;
-			continue;
-		}
-		if (!fullPath.startsWith(fs.realpathSync(cwd) + "/")) {
-			skipped++;
-			continue;
-		}
-
-		let stat: fs.Stats;
-		try {
-			stat = fs.statSync(fullPath);
-		} catch {
-			skipped++;
-			continue;
-		}
-
-		if (stat.size > MAX_FILE_SIZE) {
-			skipped++;
-			continue;
-		}
-
-		let content: string;
-		try {
-			content = fs.readFileSync(fullPath, "utf-8");
-		} catch {
-			skipped++;
-			continue;
-		}
-
-		const symbols = extractSymbols(content, language);
-		if (!symbols) {
-			skipped++;
-			continue;
-		}
-
-		files.push({
-			path: relPath,
-			mtime: stat.mtimeMs,
-			language,
-			symbols,
-			imports: extractImports(content, language),
-			refs: extractRefs(content, language),
-		});
-	}
-
-	return {
-		files,
-		skipped,
-		truncated,
-		duration: Date.now() - start,
-	};
 }

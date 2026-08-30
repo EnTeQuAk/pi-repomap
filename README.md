@@ -41,7 +41,7 @@ Three tiers of detail to maximize visibility within a token budget:
 - **Exports only** for mid-tier files
 - **File listing** with symbol counts for the rest
 
-The map is cached and incrementally updated. Only files with changed modification times get re-parsed.
+The map is cached and incrementally updated. Only files whose content changed get re-parsed, verified by SHA-256 content hash.
 
 ## Install
 
@@ -64,6 +64,7 @@ npm run check       # Type check + lint
 npm run type-check  # TypeScript type checking only
 npm run lint        # ESLint only 
 npm run lint:fix    # Auto-fix ESLint issues
+npm run smoke       # Pipeline smoke test (git/tree-sitter cache/config)
 ```
 
 > **Note**: Native tree-sitter requires a C++ toolchain. On Node.js 24+, you may need `CXXFLAGS="-std=c++20"` during `npm install`.
@@ -80,14 +81,14 @@ The extension works automatically. By default, it uses the `auto` refresh strate
 
 ### Configuration
 
-Control when the repo map is injected to balance context efficiency with freshness:
+Control when the repo map is injected to balance context efficiency with freshness.
+Create a `repomap.json` in the global agent directory (`~/.pi/agent/repomap.json`) or
+in the project config directory (`.pi/repomap.json`). Project settings override global ones:
 
 ```json
 {
-  "repomap": {
-    "refreshStrategy": "auto",
-    "tokenBudget": 4096
-  }
+  "refreshStrategy": "auto",
+  "tokenBudget": 4096
 }
 ```
 
@@ -100,8 +101,13 @@ Control when the repo map is injected to balance context efficiency with freshne
 - `never` - Disable repo map injection completely
 
 **Token Budget:**
-- Explicit number (e.g., `4096`) - Fixed token limit
-- `null` (default) - Auto-scale to ~3% of model context window
+- Explicit number (e.g., `4096`) - Fixed token limit, clamped to 512..65536
+- Omitted (default) - Auto-scale to ~3% of model context window
+
+**CLI flag:** `pi --no-repomap` disables injection for a single run.
+
+**Token efficiency:** repeated injections never accumulate; before every LLM call
+all but the newest repo map message are pruned from the prompt.
 
 ### LLM Tool
 
@@ -120,14 +126,14 @@ Tree-sitter itself supports [hundreds of languages](https://tree-sitter.github.i
 ## How it works
 
 1. **Scan**: Walk git-tracked files (`git ls-files`), filter by language, skip generated files (`.g.dart`, `.freezed.dart`, etc.) and vendored directories
-2. **Parse**: Each file is parsed with native tree-sitter into a concrete syntax tree
-3. **Query**: Zed-derived `.scm` queries extract symbol definitions and inheritance info
-4. **Refs**: Separate `.refs.scm` queries extract identifier references for cross-file ranking
+2. **Staleness**: Compare mtimes against the last build; unchanged files cost nothing
+3. **Parse**: Changed files are parsed once with native tree-sitter; files whose content hash still matches are reused without re-parsing
+4. **Query**: Zed-derived `.scm` queries extract symbol definitions, imports, and identifier references from the same tree
 5. **Rank**: PageRank on the reference graph surfaces the most important files first
-6. **Cache**: Results stored in `.pi/cache/repomap.json` with per-file mtime tracking
+6. **Cache**: Results stored in `.pi/cache/repomap.json` with per-file mtime and content hash
 7. **Format**: Symbols are formatted into three tiers within a token budget and injected via `before_agent_start`
 
-Token budget scales with model context window (~3%, kept between 2048 and 16384 tokens). Incremental updates: only files with changed mtimes get re-parsed. A git HEAD change triggers a full rebuild.
+Token budget scales with model context window (~3%, kept between 2048 and 16384 tokens). Branch switches are cheap: git resets mtimes on checkout, but the content hash check reuses cached symbols for unchanged files. Only cached files written by the current process are trusted, so the first build after starting pi parses the repository once.
 
 ## Credits
 

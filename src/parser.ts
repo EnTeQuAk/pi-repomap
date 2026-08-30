@@ -1,8 +1,8 @@
 /**
  * Tree-sitter parser and query engine.
  *
- * Loads language grammars, runs Zed-derived outline.scm queries,
- * and extracts symbols from query matches.
+ * Loads language grammars, runs Zed-derived outline queries,
+ * and extracts symbols, imports, and references from query matches.
  */
 
 import Parser from "tree-sitter";
@@ -45,14 +45,31 @@ export interface FileSymbols {
 	symbols: Symbol[];
 }
 
+/** Full extraction from one file: symbols plus import and reference names. */
+export interface FileAnalysis {
+	symbols: Symbol[];
+	imports: string[];
+	refs: string[];
+}
+
 // Compiled queries, cached after first use. Keyed by "language" or "language.imports".
 const queryCache: Map<string, Parser.Query> = new Map();
 
-/**
- * Load a tree-sitter language grammar.
- */
-function loadLanguage(language: string): Parser.Language | null {
-	return GRAMMARS[language] ?? null;
+// One Parser instance per language, reused across files. Allocating a
+// parser per file (per query, previously) shows up as GC churn on large repos.
+const parserCache: Map<string, Parser> = new Map();
+
+function getParser(language: string): Parser | null {
+	const lang = GRAMMARS[language];
+	if (!lang) return null;
+
+	let parser = parserCache.get(language);
+	if (!parser) {
+		parser = new Parser();
+		parser.setLanguage(lang);
+		parserCache.set(language, parser);
+	}
+	return parser;
 }
 
 /**
@@ -76,7 +93,7 @@ function loadQuery(language: string, queryType: string = ""): Parser.Query | nul
 	const cached = queryCache.get(cacheKey);
 	if (cached) return cached;
 
-	const lang = loadLanguage(language);
+	const lang = GRAMMARS[language];
 	if (!lang) return null;
 
 	const filename = queryType ? `${language}.${queryType}.scm` : `${language}.scm`;
@@ -96,31 +113,80 @@ function loadQuery(language: string, queryType: string = ""): Parser.Query | nul
 }
 
 /**
+ * Parse source once and run every available query against the same tree.
+ *
+ * Returns null if the language is unsupported or parsing fails.
+ * Never throws; malformed files are silently skipped.
+ */
+export function analyzeFile(content: string, language: string): FileAnalysis | null {
+	const parser = getParser(language);
+	const symbolQuery = loadQuery(language);
+	if (!parser || !symbolQuery) return null;
+
+	let tree: Parser.Tree;
+	try {
+		tree = parser.parse(content);
+	} catch {
+		return null;
+	}
+
+	const symbols = assignDepths(matchesToSymbols(symbolQuery.matches(tree.rootNode)));
+
+	// Imports are deduped; refs keep duplicates because the formatter
+	// weights cross-file edges by reference count.
+	const imports = runQuery(tree, language, "imports", "path", (c) => {
+		// Strip surrounding quotes (Go's interpreted_string_literal includes them)
+		return c.node.text.replace(/^["']|["']$/g, "");
+	});
+	const refs = runQuery(tree, language, "refs", "name.reference", (c) => c.node.text);
+
+	return { symbols, imports: [...new Set(imports)], refs };
+}
+
+/**
+ * Run a cached query against an already-parsed tree and collect
+ * transformed values of the named capture from each match.
+ */
+function runQuery(
+	tree: Parser.Tree,
+	language: string,
+	queryType: string,
+	captureName: string,
+	transform: (capture: Parser.QueryCapture) => string,
+): string[] {
+	const query = loadQuery(language, queryType);
+	if (!query) return [];
+
+	const values: string[] = [];
+	for (const match of query.matches(tree.rootNode)) {
+		const capture = match.captures.find((c) => c.name === captureName);
+		if (!capture) continue;
+		const value = transform(capture);
+		if (value) values.push(value);
+	}
+	return values;
+}
+
+/**
  * Parse a source file and extract symbols using the outline query.
  *
  * Returns null if the language is unsupported or parsing fails.
  * Never throws; malformed files are silently skipped.
  */
-export function extractSymbols(sourceCode: string, language: string): FileSymbols | null {
-	const lang = loadLanguage(language);
+export function extractSymbols(content: string, language: string): FileSymbols | null {
+	const parser = getParser(language);
 	const query = loadQuery(language);
-	if (!lang || !query) return null;
-
-	const parser = new Parser();
-	parser.setLanguage(lang);
+	if (!parser || !query) return null;
 
 	let tree: Parser.Tree;
 	try {
-		tree = parser.parse(sourceCode);
+		tree = parser.parse(content);
 	} catch {
 		return null;
 	}
 
-	const matches = query.matches(tree.rootNode);
-	const rawSymbols = matchesToSymbols(matches);
-	const nested = assignDepths(rawSymbols);
-
-	return { language, symbols: nested };
+	const symbols = assignDepths(matchesToSymbols(query.matches(tree.rootNode)));
+	return { language, symbols };
 }
 
 /**
@@ -207,77 +273,6 @@ function assignDepths(symbols: Symbol[]): Symbol[] {
 }
 
 /**
- * Extract import/require paths from a source file using tree-sitter queries.
- *
- * Returns raw path strings as they appear in the source (e.g. "./foo", "express",
- * "celery.app"). Resolving these to file paths is the caller's job.
- */
-export function extractImports(sourceCode: string, language: string): string[] {
-	const lang = loadLanguage(language);
-	const query = loadQuery(language, "imports");
-	if (!lang || !query) return [];
-
-	const parser = new Parser();
-	parser.setLanguage(lang);
-
-	let tree: Parser.Tree;
-	try {
-		tree = parser.parse(sourceCode);
-	} catch {
-		return [];
-	}
-
-	const matches = query.matches(tree.rootNode);
-	const paths: string[] = [];
-
-	for (const match of matches) {
-		const pathCapture = match.captures.find((c) => c.name === "path");
-		if (pathCapture) {
-			// Strip surrounding quotes if present (Go's interpreted_string_literal includes them)
-			const raw = pathCapture.node.text.replace(/^["']|["']$/g, "");
-			if (raw) paths.push(raw);
-		}
-	}
-
-	return [...new Set(paths)];
-}
-
-/**
- * Extract identifier references from a source file.
- *
- * Returns a list of identifier names that are used (called, instantiated,
- * type-referenced) in the file. Used for cross-file ranking: if file A
- * references identifier X defined in file B, that's an edge A -> B.
- */
-export function extractRefs(sourceCode: string, language: string): string[] {
-	const lang = loadLanguage(language);
-	const query = loadQuery(language, "refs");
-	if (!lang || !query) return [];
-
-	const parser = new Parser();
-	parser.setLanguage(lang);
-
-	let tree: Parser.Tree;
-	try {
-		tree = parser.parse(sourceCode);
-	} catch {
-		return [];
-	}
-
-	const matches = query.matches(tree.rootNode);
-	const refs: string[] = [];
-
-	for (const match of matches) {
-		const refCapture = match.captures.find((c) => c.name === "name.reference");
-		if (refCapture) {
-			refs.push(refCapture.node.text);
-		}
-	}
-
-	return refs;
-}
-
-/**
  * List supported language names.
  */
 export function supportedLanguages(): string[] {
@@ -288,5 +283,5 @@ export function supportedLanguages(): string[] {
  * Check if a language has a grammar and query available.
  */
 export function isLanguageAvailable(language: string): boolean {
-	return loadLanguage(language) !== null && loadQuery(language) !== null;
+	return loadQuery(language) !== null;
 }

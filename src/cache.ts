@@ -2,8 +2,9 @@
  * Repo map cache.
  *
  * Stores symbol data as JSON in .pi/cache/repomap.json.
- * Uses file mtime as the primary freshness signal, with
- * git HEAD hash as a secondary check.
+ * Uses file mtime as the primary freshness signal, with a SHA-256 content
+ * hash to skip re-parsing on mtime-only changes, and git HEAD as a
+ * secondary check.
  */
 
 import * as fs from "node:fs";
@@ -13,6 +14,8 @@ import type { Symbol } from "./parser.ts";
 export interface CachedFile {
 	mtime: number;
 	language: string;
+	/** SHA-256 of the content the symbols were extracted from */
+	hash: string;
 	symbols: Symbol[];
 	imports: string[];
 	refs: string[];
@@ -25,7 +28,10 @@ export interface RepoMap {
 	files: Record<string, CachedFile>;
 }
 
-const CACHE_VERSION = "1";
+const CACHE_VERSION = "2";
+
+/** Cache schema version, validated on load and written on save. */
+export { CACHE_VERSION };
 
 /**
  * Resolve the cache file path for a project.
@@ -75,41 +81,6 @@ export function save(cwd: string, map: RepoMap): void {
 	const tmp = `${p}.tmp`;
 	fs.writeFileSync(tmp, JSON.stringify(output), "utf-8");
 	fs.renameSync(tmp, p);
-}
-
-/**
- * Find files that need re-scanning.
- *
- * Compares current file mtimes against the cached values.
- * Returns the set of relative paths that changed, plus
- * any new files not in the cache.
- *
- * If gitHead changed, returns null to signal a full rebuild.
- */
-export function findStaleFiles(
-	cwd: string,
-	cached: RepoMap,
-	currentGitHead: string | null,
-	currentFiles: Map<string, number>,
-): Set<string> | null {
-	// If git HEAD changed, recommend full rebuild. The mtime check
-	// will still catch most changes, but branch switches can reset
-	// mtimes without changing content. Better safe than stale.
-	if (currentGitHead && cached.gitHead && currentGitHead !== cached.gitHead) {
-		return null;
-	}
-
-	const stale = new Set<string>();
-
-	// Files that changed or are new
-	for (const [filePath, mtime] of currentFiles) {
-		const entry = cached.files[filePath];
-		if (!entry || entry.mtime < mtime) {
-			stale.add(filePath);
-		}
-	}
-
-	return stale;
 }
 
 /**

@@ -311,7 +311,10 @@ export function formatForLLM(map: RepoMap, options: FormatOptions = {}): string 
 	// Footer: count of anything that didn't fit at all
 	const hidden = scored.length - idx;
 	if (hidden > 0) {
-		const hiddenSymbols = scored.slice(idx).reduce((sum, e) => sum + e.file.symbols.length, 0);
+		let hiddenSymbols = 0;
+		for (let i = idx; i < scored.length; i++) {
+			hiddenSymbols += scored[i].file.symbols.length;
+		}
 		output += `\n\n${hidden} more files (${hiddenSymbols} symbols) not shown.`;
 	}
 
