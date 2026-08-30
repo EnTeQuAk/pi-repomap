@@ -139,11 +139,11 @@ export function listCandidateFiles(cwd: string): FileMeta[] {
  * Files that fail to read or parse are skipped; their previous cache entry,
  * if any, is left untouched by the caller.
  */
-export function parseFiles(
+export async function parseFiles(
 	cwd: string,
 	metas: FileMeta[],
 	existing: Readonly<Record<string, CachedFile>> | undefined,
-): ScannedFile[] {
+): Promise<ScannedFile[]> {
 	const files: ScannedFile[] = [];
 
 	for (const meta of metas) {
@@ -172,7 +172,7 @@ export function parseFiles(
 			continue;
 		}
 
-		const analysis = analyzeFile(content, language);
+		const analysis = await analyzeFile(content, language);
 		if (!analysis) continue;
 
 		files.push({

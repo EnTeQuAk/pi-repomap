@@ -35,6 +35,9 @@ fs.writeFileSync(path.join(proj, ".pi/repomap.json"), JSON.stringify({ tokenBudg
 execFileSync("git", ["add", "-A"], { cwd: proj });
 execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"], { cwd: proj });
 
+const { initWasm } = await import("../src/parser.ts");
+if (!(await initWasm())) throw new Error("wasm init failed");
+
 const { listCandidateFiles, parseFiles, getGitHead } = await import("../src/scanner.ts");
 const cache = await import("../src/cache.ts");
 const { formatForLLM } = await import("../src/formatter.ts");
@@ -50,7 +53,7 @@ assert.deepEqual(
 assert.ok(candidates.every((c) => c.size > 0));
 
 // -- parsing: single parse per file, three queries
-const parsed = parseFiles(proj, candidates, undefined);
+const parsed = await parseFiles(proj, candidates, undefined);
 assert.equal(parsed.length, 2);
 const main = parsed.find((f) => f.path === "src/main.ts")!;
 assert.equal(main.language, "typescript");
@@ -64,14 +67,14 @@ const helper = parsed.find((f) => f.path === "src/helper.ts")!;
 assert.ok(helper.symbols.some((s) => s.name === "helper" && s.depth === 0));
 
 // -- hash reuse: second pass reuses entries unchanged in content
-const reused = parseFiles(proj, candidates, existingFrom(parsed));
+const reused = await parseFiles(proj, candidates, existingFrom(parsed));
 const reusedMain = reused.find((f) => f.path === "src/main.ts")!;
 assert.equal(reusedMain.hash, main.hash);
 assert.strictEqual(reusedMain.symbols, main.symbols, "hash match must reuse cached symbol arrays without parsing");
 
 // changed content must re-parse and produce a different hash
 fs.writeFileSync(path.join(proj, "src/main.ts"), `export class AppV2 { run() {} }\n`);
-const afterEdit = parseFiles(proj, listCandidateFiles(proj), existingFrom(parsed));
+const afterEdit = await parseFiles(proj, listCandidateFiles(proj), existingFrom(parsed));
 const afterMain = afterEdit.find((f) => f.path === "src/main.ts")!;
 assert.notEqual(afterMain.hash, main.hash);
 assert.equal(afterMain.symbols.at(0)?.name, "AppV2");

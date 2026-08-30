@@ -1,8 +1,10 @@
-src/
 *.log
 .DS_Store
 .env*
 coverage/
+node_modules/
+scripts/
 eslint.config.js
 tsconfig.json
 .gitignore
+.aider*

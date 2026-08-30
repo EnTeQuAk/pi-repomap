@@ -67,7 +67,7 @@ npm run lint:fix    # Auto-fix ESLint issues
 npm run smoke       # Pipeline smoke test (git/tree-sitter cache/config)
 ```
 
-> **Note**: Native tree-sitter requires a C++ toolchain. On Node.js 24+, you may need `CXXFLAGS="-std=c++20"` during `npm install`.
+> **Note**: Grammars load as WASM modules from [tree-sitter-wasms](https://github.com/Gregoor/tree-sitter-wasms) via web-tree-sitter, so there is no C++ toolchain requirement and the extension works under both Node- and Bun-based pi installs.
 
 ## Usage
 
@@ -121,13 +121,13 @@ The LLM can call the `repomap` tool directly:
 
 Ships with grammars and outline queries for TypeScript, JavaScript, Python, Go, Rust, C#, and Dart/Flutter.
 
-Tree-sitter itself supports [hundreds of languages](https://tree-sitter.github.io/tree-sitter/#parsers). Adding more is a matter of installing the grammar package and dropping query files in `src/queries/`. The query format follows [Zed's conventions](https://github.com/zed-industries/zed/tree/main/crates/grammars/src) using `@name`, `@context`, `@item`, and `@inherit` captures.
+Tree-sitter itself supports [hundreds of languages](https://tree-sitter.github.io/tree-sitter/#parsers), and [tree-sitter-wasms](https://github.com/Gregoor/tree-sitter-wasms) ships prebuilt WASM grammars for most of them. Adding more is a matter of adding an entry to `GRAMMAR_FILES` in `src/parser.ts` and dropping query files in `src/queries/`. The query format follows [Zed's conventions](https://github.com/zed-industries/zed/tree/main/crates/grammars/src) using `@name`, `@context`, `@item`, and `@inherit` captures.
 
 ## How it works
 
 1. **Scan**: Walk git-tracked files (`git ls-files`), filter by language, skip generated files (`.g.dart`, `.freezed.dart`, etc.) and vendored directories
 2. **Staleness**: Compare mtimes against the last build; unchanged files cost nothing
-3. **Parse**: Changed files are parsed once with native tree-sitter; files whose content hash still matches are reused without re-parsing
+3. **Parse**: Changed files are parsed once via web-tree-sitter (WASM grammars); files whose content hash still matches are reused without re-parsing
 4. **Query**: Zed-derived `.scm` queries extract symbol definitions, imports, and identifier references from the same tree
 5. **Rank**: PageRank on the reference graph surfaces the most important files first
 6. **Cache**: Results stored in `.pi/cache/repomap.json` with per-file mtime and content hash

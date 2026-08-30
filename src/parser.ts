@@ -1,35 +1,15 @@
 /**
- * Tree-sitter parser and query engine.
+ * Web-tree-sitter (WASM) parser and query engine.
  *
- * Loads language grammars, runs Zed-derived outline queries,
- * and extracts symbols, imports, and references from query matches.
+ * Loads grammar WASM modules from tree-sitter-wasms and runs Zed-derived
+ * outline queries. WASM keeps the extension loadable inside pi's Bun-built
+ * binary, where native N-API addons cannot resolve their prebuilds.
  */
 
-import Parser from "tree-sitter";
+import type { Language, Node as TSNode, QueryMatch, Tree as TSTree } from "web-tree-sitter";
+import { createRequire } from "node:module";
 import * as fs from "node:fs";
 import * as path from "node:path";
-
-// Grammar imports. Loaded eagerly because dynamic import() of native
-// modules is unreliable in jiti. tree-sitter-typescript exports
-// { typescript, tsx }; other grammars export the language directly.
-import TSGrammar from "tree-sitter-typescript";
-import JSGrammar from "tree-sitter-javascript";
-import PYGrammar from "tree-sitter-python";
-import GOGrammar from "tree-sitter-go";
-import RSGrammar from "tree-sitter-rust";
-import CSGrammar from "tree-sitter-c-sharp";
-import DartGrammar from "tree-sitter-dart";
-
-const GRAMMARS: Record<string, Parser.Language> = {
-	typescript: TSGrammar.typescript as unknown as Parser.Language,
-	tsx: TSGrammar.tsx as unknown as Parser.Language,
-	javascript: JSGrammar as unknown as Parser.Language,
-	python: PYGrammar as unknown as Parser.Language,
-	go: GOGrammar as unknown as Parser.Language,
-	rust: RSGrammar as unknown as Parser.Language,
-	csharp: CSGrammar as unknown as Parser.Language,
-	dart: DartGrammar as unknown as Parser.Language,
-};
 
 export interface Symbol {
 	name: string;
@@ -52,24 +32,70 @@ export interface FileAnalysis {
 	refs: string[];
 }
 
-// Compiled queries, cached after first use. Keyed by "language" or "language.imports".
-const queryCache: Map<string, Parser.Query> = new Map();
+/**
+ * Grammar WASM files from tree-sitter-wasms, keyed by language name.
+ * tree-sitter-typescript exports { typescript, tsx }; the rest are 1:1.
+ */
+const GRAMMAR_FILES: Record<string, string> = {
+	typescript: "tree-sitter-typescript.wasm",
+	tsx: "tree-sitter-tsx.wasm",
+	javascript: "tree-sitter-javascript.wasm",
+	python: "tree-sitter-python.wasm",
+	go: "tree-sitter-go.wasm",
+	rust: "tree-sitter-rust.wasm",
+	csharp: "tree-sitter-c_sharp.wasm",
+	dart: "tree-sitter-dart.wasm",
+};
 
-// One Parser instance per language, reused across files. Allocating a
-// parser per file (per query, previously) shows up as GC churn on large repos.
-const parserCache: Map<string, Parser> = new Map();
+type WebTreeSitter = typeof import("web-tree-sitter");
+type Query = ReturnType<Language["query"]>;
 
-function getParser(language: string): Parser | null {
-	const lang = GRAMMARS[language];
-	if (!lang) return null;
+let treeSitter: WebTreeSitter | null = null;
+let initPromise: Promise<void> | null = null;
+let wasmDir: string | null = null;
 
-	let parser = parserCache.get(language);
-	if (!parser) {
-		parser = new Parser();
-		parser.setLanguage(lang);
-		parserCache.set(language, parser);
+// Loaded grammars and compiled queries, cached after first use.
+const languageCache: Map<string, Language> = new Map();
+const queryCache: Map<string, Query> = new Map();
+
+/**
+ * Initialize the WASM parser runtime. Safe to call repeatedly; concurrent
+ * callers share one initialization.
+ */
+export async function initWasm(): Promise<boolean> {
+	if (treeSitter) return true;
+	initPromise ??= initialize();
+	try {
+		await initPromise;
+	} catch (err) {
+		console.error(`[repomap] failed to initialize web-tree-sitter: ${String(err)}`);
+		initPromise = null;
+		return false;
 	}
-	return parser;
+	return treeSitter !== null;
+}
+
+async function initialize(): Promise<void> {
+	const mod = (await import("web-tree-sitter")) as unknown as WebTreeSitter;
+	// createRequire works under jiti (pi's loader) and native Node ESM alike.
+	const cjsRequire = createRequire(import.meta.url);
+
+	// The default Parser.init() resolve works under Node and jiti/Bun; if it
+	// cannot locate the core WASM, point it at the package file explicitly.
+	try {
+		await mod.Parser.init();
+	} catch {
+		await mod.Parser.init({
+			locateFile: () => cjsRequire.resolve("web-tree-sitter/tree-sitter.wasm"),
+		});
+	}
+
+	const pkgJson = cjsRequire.resolve("tree-sitter-wasms/package.json");
+	const dir = path.join(path.dirname(pkgJson), "out");
+	if (!fs.existsSync(dir)) throw new Error(`tree-sitter-wasms not found at ${dir}`);
+
+	treeSitter = mod;
+	wasmDir = dir;
 }
 
 /**
@@ -84,17 +110,33 @@ function resolveQueryDir(): string {
 	return path.join(path.dirname(new URL(import.meta.url).pathname), "queries");
 }
 
+async function loadLanguage(language: string): Promise<Language | null> {
+	const cached = languageCache.get(language);
+	if (cached) return cached;
+
+	const wasmFile = GRAMMAR_FILES[language];
+	if (!treeSitter || !wasmDir || !wasmFile) return null;
+
+	const wasmPath = path.join(wasmDir, wasmFile);
+	if (!fs.existsSync(wasmPath)) return null;
+
+	const lang = await treeSitter.Language.load(wasmPath);
+	languageCache.set(language, lang);
+	return lang;
+}
+
 /**
  * Load and compile a .scm query file.
  * Supports both outline queries (language.scm) and import queries (language.imports.scm).
  */
-function loadQuery(language: string, queryType: string = ""): Parser.Query | null {
+async function loadQuery(language: string, queryType: string = ""): Promise<Query | null> {
 	const cacheKey = queryType ? `${language}.${queryType}` : language;
 	const cached = queryCache.get(cacheKey);
 	if (cached) return cached;
 
-	const lang = GRAMMARS[language];
-	if (!lang) return null;
+	const TreeSitter = treeSitter;
+	const lang = await loadLanguage(language);
+	if (!TreeSitter || !lang) return null;
 
 	const filename = queryType ? `${language}.${queryType}.scm` : `${language}.scm`;
 	const queryFile = path.join(resolveQueryDir(), filename);
@@ -103,7 +145,7 @@ function loadQuery(language: string, queryType: string = ""): Parser.Query | nul
 
 	try {
 		const source = fs.readFileSync(queryFile, "utf-8");
-		const query = new Parser.Query(lang, source);
+		const query = new TreeSitter.Query(lang, source);
 		queryCache.set(cacheKey, query);
 		return query;
 	} catch (err) {
@@ -118,75 +160,111 @@ function loadQuery(language: string, queryType: string = ""): Parser.Query | nul
  * Returns null if the language is unsupported or parsing fails.
  * Never throws; malformed files are silently skipped.
  */
-export function analyzeFile(content: string, language: string): FileAnalysis | null {
-	const parser = getParser(language);
-	const symbolQuery = loadQuery(language);
-	if (!parser || !symbolQuery) return null;
+export async function analyzeFile(content: string, language: string): Promise<FileAnalysis | null> {
+	const TreeSitter = treeSitter;
+	if (!TreeSitter) return null;
 
-	let tree: Parser.Tree;
-	try {
-		tree = parser.parse(content);
-	} catch {
+	const symbolQuery = await loadQuery(language);
+	if (!symbolQuery) return null;
+
+	const parser = new TreeSitter.Parser();
+	const lang = await loadLanguage(language);
+	if (!lang) {
+		parser.delete();
 		return null;
 	}
+	parser.setLanguage(lang);
 
-	const symbols = assignDepths(matchesToSymbols(symbolQuery.matches(tree.rootNode)));
+	let tree: TSTree | null = null;
+	try {
+		tree = parser.parse(content);
+		if (!tree) return null;
+		const rootNode = tree.rootNode;
 
-	// Imports are deduped; refs keep duplicates because the formatter
-	// weights cross-file edges by reference count.
-	const imports = runQuery(tree, language, "imports", "path", (c) => {
-		// Strip surrounding quotes (Go's interpreted_string_literal includes them)
-		return c.node.text.replace(/^["']|["']$/g, "");
-	});
-	const refs = runQuery(tree, language, "refs", "name.reference", (c) => c.node.text);
+		const symbols = assignDepths(matchesToSymbols(symbolQuery.matches(rootNode)));
 
-	return { symbols, imports: [...new Set(imports)], refs };
-}
+		// Imports are deduped; refs keep duplicates because the formatter
+		// weights cross-file edges by reference count.
+		const [importsQuery, refsQuery] = await Promise.all([
+			loadQuery(language, "imports"),
+			loadQuery(language, "refs"),
+		]);
+		const imports = collectCaptures(
+			rootNode,
+			importsQuery,
+			"path",
+			(node) =>
+				// Strip surrounding quotes (Go's interpreted_string_literal includes them)
+				node.text.replace(/^["']|["']$/g, ""),
+		);
+		const refs = collectCaptures(rootNode, refsQuery, "name.reference", (node) => node.text);
 
-/**
- * Run a cached query against an already-parsed tree and collect
- * transformed values of the named capture from each match.
- */
-function runQuery(
-	tree: Parser.Tree,
-	language: string,
-	queryType: string,
-	captureName: string,
-	transform: (capture: Parser.QueryCapture) => string,
-): string[] {
-	const query = loadQuery(language, queryType);
-	if (!query) return [];
-
-	const values: string[] = [];
-	for (const match of query.matches(tree.rootNode)) {
-		const capture = match.captures.find((c) => c.name === captureName);
-		if (!capture) continue;
-		const value = transform(capture);
-		if (value) values.push(value);
+		return { symbols, imports: [...new Set(imports)], refs };
+	} catch (err) {
+		// web-tree-sitter can end up in an irrecoverable state after malformed
+		// parses; failing closed here only leaves symbols missing for one file.
+		console.error(`[repomap] parse failed for ${language}: ${String(err)}`);
+		return null;
+	} finally {
+		tree?.delete();
+		parser.delete();
 	}
-	return values;
 }
 
 /**
  * Parse a source file and extract symbols using the outline query.
  *
  * Returns null if the language is unsupported or parsing fails.
- * Never throws; malformed files are silently skipped.
  */
-export function extractSymbols(content: string, language: string): FileSymbols | null {
-	const parser = getParser(language);
-	const query = loadQuery(language);
-	if (!parser || !query) return null;
+export async function extractSymbols(content: string, language: string): Promise<FileSymbols | null> {
+	const TreeSitter = treeSitter;
+	if (!TreeSitter) return null;
 
-	let tree: Parser.Tree;
-	try {
-		tree = parser.parse(content);
-	} catch {
+	const symbolQuery = await loadQuery(language);
+	if (!symbolQuery) return null;
+
+	const parser = new TreeSitter.Parser();
+	const lang = await loadLanguage(language);
+	if (!lang) {
+		parser.delete();
 		return null;
 	}
+	parser.setLanguage(lang);
 
-	const symbols = assignDepths(matchesToSymbols(query.matches(tree.rootNode)));
-	return { language, symbols };
+	let tree: TSTree | null = null;
+	try {
+		tree = parser.parse(content);
+		if (!tree) return null;
+		return { language, symbols: assignDepths(matchesToSymbols(symbolQuery.matches(tree.rootNode))) };
+	} catch (err) {
+		console.error(`[repomap] parse failed for ${language}: ${String(err)}`);
+		return null;
+	} finally {
+		tree?.delete();
+		parser.delete();
+	}
+}
+
+/**
+ * Run a query against an already-parsed tree and collect transformed values
+ * of the named capture from each match.
+ */
+function collectCaptures(
+	rootNode: TSNode,
+	query: Query | null,
+	captureName: string,
+	transform: (node: TSNode) => string,
+): string[] {
+	if (!query) return [];
+
+	const values: string[] = [];
+	for (const match of query.matches(rootNode)) {
+		const capture = match.captures.find((c) => c.name === captureName);
+		if (!capture) continue;
+		const value = transform(capture.node);
+		if (value) values.push(value);
+	}
+	return values;
 }
 
 /**
@@ -195,7 +273,7 @@ export function extractSymbols(content: string, language: string): FileSymbols |
  * Each match has captures named @name, @context, @item, @annotation.
  * We pull the symbol name, context keywords, and source range from these.
  */
-function matchesToSymbols(matches: Parser.QueryMatch[]): Symbol[] {
+function matchesToSymbols(matches: QueryMatch[]): Symbol[] {
 	// Multiple query patterns can match the same node (e.g., a class pattern
 	// plus an inheritance pattern). We key by the @item node's start position
 	// and merge captures across matches.
@@ -276,12 +354,5 @@ function assignDepths(symbols: Symbol[]): Symbol[] {
  * List supported language names.
  */
 export function supportedLanguages(): string[] {
-	return Object.keys(GRAMMARS);
-}
-
-/**
- * Check if a language has a grammar and query available.
- */
-export function isLanguageAvailable(language: string): boolean {
-	return loadQuery(language) !== null;
+	return Object.keys(GRAMMAR_FILES);
 }

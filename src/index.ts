@@ -15,7 +15,7 @@ import * as cache from "./cache.ts";
 import { loadConfig, type RepoMapConfig } from "./config.ts";
 import { getGitHead, listCandidateFiles, parseFiles, type ScannedFile } from "./scanner.ts";
 import { detectLanguage } from "./languages.ts";
-import { extractSymbols } from "./parser.ts";
+import { extractSymbols, initWasm } from "./parser.ts";
 import { formatForLLM, formatFileOutline } from "./formatter.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -41,7 +41,9 @@ function getExistingMap(cwd: string): cache.RepoMap | null {
  * switches cheap: git resets mtimes on checkout, but hash-identical files
  * reuse their cached symbols.
  */
-function buildMap(cwd: string, force: boolean = false): cache.RepoMap {
+async function buildMap(cwd: string, force: boolean = false): Promise<cache.RepoMap> {
+	if (!(await initWasm())) throw new Error("web-tree-sitter failed to initialize");
+
 	const gitHead = getGitHead(cwd);
 	const candidates = listCandidateFiles(cwd);
 	const currentPaths = new Set(candidates.map((c) => c.path));
@@ -55,7 +57,7 @@ function buildMap(cwd: string, force: boolean = false): cache.RepoMap {
 			gitHead,
 			files: {},
 		};
-		const parsed = parseFiles(cwd, candidates, undefined);
+		const parsed = await parseFiles(cwd, candidates, undefined);
 		for (const f of parsed) fresh.files[f.path] = toCachedFile(f);
 		applyDeletions(fresh, currentPaths);
 		memoMaps.set(cwd, fresh);
@@ -71,7 +73,7 @@ function buildMap(cwd: string, force: boolean = false): cache.RepoMap {
 	});
 	if (stale.length > 0) {
 		// Parse only stale files, reusing cached entries whose hash matches.
-		const parsed = parseFiles(cwd, stale, map.files);
+		const parsed = await parseFiles(cwd, stale, map.files);
 		for (const f of parsed) map.files[f.path] = toCachedFile(f);
 		changed = true;
 	}
@@ -211,7 +213,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// Inject repo map as context based on refresh strategy
-	pi.on("before_agent_start", (_event, ctx) => {
+	pi.on("before_agent_start", async (_event, ctx) => {
 		// Scanning $HOME is noise; skip it like PurpleMyst's pi-repo-map does.
 		if (ctx.cwd === os.homedir()) return;
 		if (pi.getFlag("no-repomap")) return;
@@ -220,7 +222,7 @@ export default function (pi: ExtensionAPI) {
 
 		let map: cache.RepoMap;
 		try {
-			map = buildMap(ctx.cwd);
+			map = await buildMap(ctx.cwd);
 		} catch (err) {
 			console.error(`[repomap] buildMap failed: ${String(err)}`);
 			return;
@@ -257,7 +259,6 @@ export default function (pi: ExtensionAPI) {
 	// /repomap command for manual control
 	pi.registerCommand("repomap", {
 		description: "Show repo map status, rebuild, or configure refresh strategy",
-		// eslint-disable-next-line @typescript-eslint/require-await
 		handler: async (args, ctx) => {
 			const force = args?.includes("--force") ?? false;
 			const showConfig = args?.includes("--config") ?? false;
@@ -297,7 +298,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (force) {
 				const start = Date.now();
-				const map = buildMap(ctx.cwd, true);
+				const map = await buildMap(ctx.cwd, true);
 				const fileCount = countFiles(map);
 				const symbolCount = countSymbols(map);
 				const duration = Date.now() - start;
@@ -357,7 +358,6 @@ export default function (pi: ExtensionAPI) {
 			),
 		}),
 
-		// eslint-disable-next-line @typescript-eslint/require-await
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			switch (params.action) {
 				case "status": {
@@ -369,7 +369,7 @@ export default function (pi: ExtensionAPI) {
 
 				case "rebuild": {
 					const start = Date.now();
-					const map = buildMap(ctx.cwd, true);
+					const map = await buildMap(ctx.cwd, true);
 					const fileCount = countFiles(map);
 					const symbolCount = countSymbols(map);
 					const duration = Date.now() - start;
@@ -413,7 +413,7 @@ export default function (pi: ExtensionAPI) {
 						throw new Error(`Cannot read file: ${filePath}`);
 					}
 
-					const result = extractSymbols(content, language);
+					const result = await extractSymbols(content, language);
 					if (!result) {
 						throw new Error(`Failed to parse: ${filePath}`);
 					}
@@ -462,10 +462,10 @@ export default function (pi: ExtensionAPI) {
 
 	// Build map on session start so the cache is warm before the first
 	// prompt, and reset injection state so each session gets a fresh map.
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		lastInjection = null;
 		try {
-			buildMap(ctx.cwd);
+			await buildMap(ctx.cwd);
 		} catch {
 			// Ignore build errors at startup; before_agent_start will retry
 		}
