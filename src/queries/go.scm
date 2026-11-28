@@ -44,16 +44,10 @@
       ; the identifier so they get distinct ranges.
       (var_spec
         name: (identifier) @name @item)
-      (var_spec_list
-        (var_spec
-          name: (identifier) @name @item))
     ]))
 
-(method_elem
-  name: (_) @name
-  parameters: (parameter_list
-    "(" @context
-    ")" @context)) @item
+(method_spec
+  name: (field_identifier) @name) @item
 
 ; Fields declarations may define multiple fields, and so @item is on the
 ; declarator so they each get distinct ranges.
